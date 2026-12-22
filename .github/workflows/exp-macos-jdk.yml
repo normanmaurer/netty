@@ -1,0 +1,73 @@
+# EXPERIMENT (do not merge): compare KQueue SSL echo test times on macOS with JDK 11 vs JDK 21.
+name: Experiment macOS JDK
+
+on:
+  push:
+    branches: [ "experiment/macos-jdk21-ssl-echo" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  MAVEN_OPTS: -Xmx6g -Dhttp.keepAlive=false -Daether.connector.http.retryHandler.count=5 -Daether.connector.http.retryHandler.interval=10000 -Daether.connector.http.connectionMaxTtl=240
+
+jobs:
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - setup: macos-aarch64-java11-boringssl
+            os: macos-15
+            java: '11'
+          - setup: macos-aarch64-java21-boringssl
+            os: macos-15
+            java: '21'
+
+    runs-on: ${{ matrix.os }}
+    name: ${{ matrix.setup }}
+
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+
+      - name: Set up JDK ${{ matrix.java }}
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: 'zulu'
+          java-version: ${{ matrix.java }}
+
+      - name: Use Google Maven Central mirror
+        shell: bash
+        run: mkdir -p ~/.m2 && cp .github/maven-ci-settings.xml ~/.m2/settings.xml
+
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        continue-on-error: true
+        with:
+          path: ~/.m2/repository
+          key: cache-maven-macos-${{ matrix.os }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: |
+            cache-maven-macos-${{ matrix.os }}-
+
+      - name: Install tools via brew
+        run: brew bundle
+
+      - name: Build project
+        run: ./mvnw -B -ntp --file pom.xml clean install -Pboringssl -DskipHttp2Testsuite=true -DskipAutobahnTestsuite=true -DskipTests=true
+
+      # Same invocation as build-pr-macos, restricted to the SSL echo classes plus plain echo classes as a control.
+      - name: Run kqueue SSL echo tests
+        run: >
+          ./mvnw -B -ntp --file pom.xml package -Pboringssl -pl transport-native-kqueue
+          -Dtest='KQueueSocketSslEchoTest,KQueueJdkLoopbackSocketSslEchoTest,KQueueDomainSocketSslEchoTest,KQueueSocketEchoTest,KQueueDomainSocketEchoTest'
+          -Dsurefire.failIfNoSpecifiedTests=false
+
+      - name: Show timings
+        if: ${{ always() }}
+        run: grep -h -E 'Tests run:.*Time elapsed' transport-native-kqueue/target/surefire-reports/*.txt || true
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: ${{ always() }}
+        with:
+          name: surefire-${{ matrix.setup }}
+          path: '**/target/surefire-reports/'
