@@ -439,6 +439,69 @@ public class ChannelOutboundBufferTest {
     }
 
     @Test
+    public void testWritabilityChangedOnlyOnTransitions() {
+        final StringBuilder buf = new StringBuilder();
+        EmbeddedChannel ch = new EmbeddedChannel(new ChannelInboundHandlerAdapter() {
+            @Override
+            public void channelWritabilityChanged(ChannelHandlerContext ctx) {
+                buf.append(ctx.channel().isWritable());
+                buf.append(' ');
+            }
+        });
+
+        ch.config().setWriteBufferLowWaterMark(128);
+        ch.config().setWriteBufferHighWaterMark(256);
+
+        ChannelOutboundBuffer cob = ch.unsafe().outboundBuffer();
+
+        // Staying below the low water mark while writing and removing must not trigger channelWritabilityChanged().
+        ch.write(buffer().writeZero(1));
+        cob.addFlush();
+        assertTrue(cob.remove());
+        assertTrue(ch.isWritable());
+        assertEquals("", buf.toString());
+
+        // Exceeding the high water mark makes the channel unwritable, exceeding it again must not notify again.
+        ch.write(buffer().writeZero(257));
+        assertEquals("false ", buf.toString());
+        ch.write(buffer().writeZero(257));
+        assertFalse(ch.isWritable());
+        assertEquals("false ", buf.toString());
+
+        // A user-defined writability flag keeps the channel unwritable while the pending bytes drain.
+        cob.setUserDefinedWritability(1, false);
+        ch.runPendingTasks();
+        cob.addFlush();
+        assertTrue(cob.remove());
+        assertTrue(cob.remove());
+        assertEquals(0L, cob.totalPendingWriteBytes());
+        assertFalse(ch.isWritable());
+        assertEquals("false ", buf.toString());
+
+        // Removing more bytes while the water mark bit is already cleared must not change anything.
+        ch.write(buffer().writeZero(1));
+        cob.addFlush();
+        assertTrue(cob.remove());
+        assertFalse(ch.isWritable());
+        assertEquals("false ", buf.toString());
+
+        // Clearing the user-defined flag makes the channel writable again.
+        cob.setUserDefinedWritability(1, true);
+        ch.runPendingTasks();
+        assertTrue(ch.isWritable());
+        assertEquals("false true ", buf.toString());
+
+        // Staying below the low water mark again must not trigger another notification.
+        ch.write(buffer().writeZero(1));
+        cob.addFlush();
+        assertTrue(cob.remove());
+        assertTrue(ch.isWritable());
+        assertEquals("false true ", buf.toString());
+
+        safeClose(ch);
+    }
+
+    @Test
     public void testWriteAndFlushFromWritabilityChangedCausedByCancelledWrite() {
         final List<ChannelFuture> reentrantWrites = new ArrayList<ChannelFuture>();
         EmbeddedChannel ch = new EmbeddedChannel(new ChannelInboundHandlerAdapter() {

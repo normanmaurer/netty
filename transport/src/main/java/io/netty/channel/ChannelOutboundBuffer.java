@@ -637,6 +637,10 @@ public final class ChannelOutboundBuffer {
         for (;;) {
             final int oldValue = unwritable;
             final int newValue = oldValue & ~1;
+            if (oldValue == newValue) {
+                // Already writable (the common case when draining below the low water mark), skip the CAS.
+                break;
+            }
             if (UNWRITABLE_UPDATER.compareAndSet(this, oldValue, newValue)) {
                 if (oldValue != 0 && newValue == 0) {
                     fireChannelWritabilityChanged(invokeLater);
@@ -650,6 +654,10 @@ public final class ChannelOutboundBuffer {
         for (;;) {
             final int oldValue = unwritable;
             final int newValue = oldValue | 1;
+            if (oldValue == newValue) {
+                // Already unwritable because of the high water mark, skip the CAS.
+                break;
+            }
             if (UNWRITABLE_UPDATER.compareAndSet(this, oldValue, newValue)) {
                 if (oldValue == 0) {
                     fireChannelWritabilityChanged(invokeLater);
