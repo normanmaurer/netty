@@ -63,4 +63,9 @@ public final class IoUringFixedBufferRingAllocator extends AbstractIoUringBuffer
     protected int nextBufferSize() {
         return bufferSize;
     }
+
+    @Override
+    int minBufferSize() {
+        return bufferSize;
+    }
 }

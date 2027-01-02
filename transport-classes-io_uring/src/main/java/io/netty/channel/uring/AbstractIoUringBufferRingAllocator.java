@@ -83,4 +83,11 @@ public abstract class AbstractIoUringBufferRingAllocator implements IoUringBuffe
      * @return  the next size.
      */
     protected abstract int nextBufferSize();
+
+    /**
+     * Returns the size of the smallest buffer this allocator may allocate, or {@code 0} if it is not known.
+     */
+    int minBufferSize() {
+        return 0;
+    }
 }

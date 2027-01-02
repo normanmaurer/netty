@@ -95,10 +95,10 @@ public final class IoUringBufferRingConfig {
         }
         this.allocator = ObjectUtil.checkNotNull(allocator, "allocator");
         // The kernel does not check the minLeft for a buffer it did not use yet, so smaller buffers would truncate.
-        if (minLeft > 0 && allocator instanceof IoUringFixedBufferRingAllocator) {
-            int bufferSize = ((IoUringFixedBufferRingAllocator) allocator).nextBufferSize();
-            if (bufferSize < minLeft) {
-                throw new IllegalArgumentException("bufferSize: " + bufferSize +
+        if (minLeft > 0 && allocator instanceof AbstractIoUringBufferRingAllocator) {
+            int minBufferSize = ((AbstractIoUringBufferRingAllocator) allocator).minBufferSize();
+            if (minBufferSize > 0 && minBufferSize < minLeft) {
+                throw new IllegalArgumentException("minimum buffer size: " + minBufferSize +
                         " (expected: >= minLeft (" + minLeft + "))");
             }
         }
@@ -301,9 +301,9 @@ public final class IoUringBufferRingConfig {
          * This is required to use an incremental buffer ring for datagram channels, see
          * {@link #minLeftForDatagram(int)}. It applies to all channels that use this buffer ring, and it does not
          * change the size of the buffers the {@link #allocator(IoUringBufferRingAllocator) allocator} provides,
-         * which must be at least this large. This is validated for an {@link IoUringFixedBufferRingAllocator}. For
-         * other allocators, like the {@link IoUringAdaptiveBufferRingAllocator}, make sure that their minimum buffer
-         * size is at least this large.
+         * which must be at least this large. This is validated for an {@link IoUringFixedBufferRingAllocator} and
+         * the minimum of an {@link IoUringAdaptiveBufferRingAllocator}. For other allocators, make sure that they
+         * never allocate smaller buffers.
          * <p>
          * A value other than {@code 0} requires {@link IoUring#isRegisterBufferRingMinLeftSupported()}.
          *

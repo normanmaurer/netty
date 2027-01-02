@@ -29,6 +29,7 @@ public final class IoUringAdaptiveBufferRingAllocator extends AbstractIoUringBuf
     public static final int DEFAULT_MAXIMUM = 65536;
 
     private final AdaptiveCalculator calculator;
+    private final int minimum;
 
     public IoUringAdaptiveBufferRingAllocator() {
         this(ByteBufAllocator.DEFAULT);
@@ -70,11 +71,18 @@ public final class IoUringAdaptiveBufferRingAllocator extends AbstractIoUringBuf
             ByteBufAllocator allocator, int minimum, int initial, int maximum, boolean largeAllocation) {
         super(allocator, largeAllocation);
         this.calculator = new AdaptiveCalculator(minimum, initial, maximum);
+        this.minimum = minimum;
     }
 
     @Override
     protected int nextBufferSize() {
         return calculator.nextSize();
+    }
+
+    @Override
+    int minBufferSize() {
+        // The AdaptiveCalculator never returns a size smaller than the minimum.
+        return minimum;
     }
 
     @Override
