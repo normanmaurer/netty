@@ -34,6 +34,7 @@ import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 
@@ -947,5 +948,136 @@ public class SingleThreadEventExecutorTest {
         executor.terminationFuture().await();
 
         assertSame(exception, executor.terminationFuture().cause());
+    }
+
+    @Test
+    @Timeout(value = 30, unit = TimeUnit.SECONDS)
+    public void testAccumulatedActiveTimeWithConcurrentReset() throws Exception {
+        final MockTicker ticker = Ticker.newMockTicker();
+        final int tasks = 100000;
+        final CountDownLatch tasksDone = new CountDownLatch(tasks);
+        final CountDownLatch activeTimeRecorded = new CountDownLatch(1);
+        final SingleThreadEventExecutor executor = new SingleThreadEventExecutor(
+                null, Executors.defaultThreadFactory(), false) {
+            @Override
+            public Ticker ticker() {
+                return ticker;
+            }
+
+            @Override
+            protected void run() {
+                do {
+                    // Use the smallest timeout so every batch stops after 64 tasks. This gives many updates of the
+                    // active time that race with the resets.
+                    if (!runAllTasks(1)) {
+                        Thread.yield();
+                    }
+                } while (!confirmShutdown());
+            }
+
+            @Override
+            protected void afterRunningAllTasks() {
+                // Called by runAllTasks(long) after the active time of the batch was recorded.
+                if (tasksDone.getCount() == 0) {
+                    activeTimeRecorded.countDown();
+                }
+            }
+        };
+
+        final AtomicBoolean stop = new AtomicBoolean();
+        final AtomicLong resetSum = new AtomicLong();
+        // Reset the accumulated active time from another thread while the event loop adds to it, like the
+        // AutoScalingEventExecutorChooserFactory does. No active time must be lost or counted twice.
+        Thread resetter = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                while (!stop.get()) {
+                    resetSum.addAndGet(executor.getAndResetAccumulatedActiveTimeNanos());
+                }
+            }
+        });
+        resetter.start();
+        try {
+            for (int i = 0; i < tasks; i++) {
+                executor.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        // The ticker only advances while tasks run, so all of it is active time.
+                        ticker.advance(1, TimeUnit.MICROSECONDS);
+                        tasksDone.countDown();
+                    }
+                });
+            }
+            activeTimeRecorded.await();
+        } finally {
+            stop.set(true);
+            resetter.join();
+        }
+
+        resetSum.addAndGet(executor.getAndResetAccumulatedActiveTimeNanos());
+        assertEquals(TimeUnit.MICROSECONDS.toNanos(tasks), resetSum.get());
+        // Nothing happened since the last reset.
+        assertEquals(0, executor.getAndResetAccumulatedActiveTimeNanos());
+
+        executor.shutdownGracefully(0, 0, TimeUnit.SECONDS);
+        // The graceful shutdown timeout is measured with the mock ticker, so advance it until the executor terminates.
+        while (!executor.awaitTermination(10, TimeUnit.MILLISECONDS)) {
+            ticker.advance(1, TimeUnit.MILLISECONDS);
+        }
+    }
+
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    public void testReportActiveIoTimeWithConcurrentReset() throws Exception {
+        final SingleThreadEventExecutor executor = new SingleThreadEventExecutor(
+                null, Executors.defaultThreadFactory(), false) {
+            @Override
+            protected void run() {
+                do {
+                    Runnable task = takeTask();
+                    if (task != null) {
+                        safeExecute(task);
+                        updateLastExecutionTime();
+                    }
+                } while (!confirmShutdown());
+            }
+        };
+
+        final int reports = 10000000;
+        final AtomicBoolean stop = new AtomicBoolean();
+        final AtomicLong resetSum = new AtomicLong();
+        final CountDownLatch resetterStarted = new CountDownLatch(1);
+        // Reset the accumulated active time from another thread while the event loop adds to it, like the
+        // AutoScalingEventExecutorChooserFactory does. A reset must never be overwritten by the event loop, which
+        // would count the same active time twice.
+        Thread resetter = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                resetterStarted.countDown();
+                while (!stop.get()) {
+                    resetSum.addAndGet(executor.getAndResetAccumulatedActiveTimeNanos());
+                }
+            }
+        });
+        resetter.start();
+        try {
+            resetterStarted.await();
+            executor.submit(new Runnable() {
+                @Override
+                public void run() {
+                    for (int i = 0; i < reports; i++) {
+                        executor.reportActiveIoTime(1);
+                    }
+                }
+            }).sync();
+        } finally {
+            stop.set(true);
+            resetter.join();
+        }
+
+        resetSum.addAndGet(executor.getAndResetAccumulatedActiveTimeNanos());
+        assertEquals(reports, resetSum.get());
+
+        executor.shutdownGracefully(0, 0, TimeUnit.SECONDS).sync();
     }
 }

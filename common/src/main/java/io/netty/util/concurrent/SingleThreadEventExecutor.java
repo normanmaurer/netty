@@ -80,8 +80,12 @@ public abstract class SingleThreadEventExecutor extends AbstractScheduledEventEx
     private static final AtomicReferenceFieldUpdater<SingleThreadEventExecutor, ThreadProperties> PROPERTIES_UPDATER =
             AtomicReferenceFieldUpdater.newUpdater(
                     SingleThreadEventExecutor.class, ThreadProperties.class, "threadProperties");
-    private static final AtomicLongFieldUpdater<SingleThreadEventExecutor> ACCUMULATED_ACTIVE_TIME_NANOS_UPDATER =
-            AtomicLongFieldUpdater.newUpdater(SingleThreadEventExecutor.class, "accumulatedActiveTimeNanos");
+    private static final AtomicLongFieldUpdater<SingleThreadEventExecutor> TOTAL_ACTIVE_TIME_NANOS_UPDATER =
+            AtomicLongFieldUpdater.newUpdater(SingleThreadEventExecutor.class, "totalActiveTimeNanos");
+    private static final AtomicLongFieldUpdater<SingleThreadEventExecutor> RESET_ACTIVE_TIME_NANOS_UPDATER =
+            AtomicLongFieldUpdater.newUpdater(SingleThreadEventExecutor.class, "resetActiveTimeNanos");
+    private static final AtomicLongFieldUpdater<SingleThreadEventExecutor> LAST_ACTIVITY_TIME_NANOS_UPDATER =
+            AtomicLongFieldUpdater.newUpdater(SingleThreadEventExecutor.class, "lastActivityTimeNanos");
     private static final AtomicIntegerFieldUpdater<SingleThreadEventExecutor> CONSECUTIVE_IDLE_CYCLES_UPDATER =
             AtomicIntegerFieldUpdater.newUpdater(SingleThreadEventExecutor.class, "consecutiveIdleCycles");
     private static final AtomicIntegerFieldUpdater<SingleThreadEventExecutor> CONSECUTIVE_BUSY_CYCLES_UPDATER =
@@ -114,8 +118,11 @@ public abstract class SingleThreadEventExecutor extends AbstractScheduledEventEx
      */
     private volatile boolean attemptRestart;
 
-    // A running total of nanoseconds this executor has spent in an "active" state.
-    private volatile long accumulatedActiveTimeNanos;
+    // A running total of nanoseconds this executor has spent in an "active" state. Only the event loop thread
+    // writes it, so it can be updated without an atomic read-modify-write.
+    private volatile long totalActiveTimeNanos;
+    // The value of totalActiveTimeNanos at the last getAndResetAccumulatedActiveTimeNanos() call.
+    private volatile long resetActiveTimeNanos;
     // Timestamp of the last recorded activity (tasks + I/O).
     private volatile long lastActivityTimeNanos;
     /**
@@ -529,7 +536,6 @@ public abstract class SingleThreadEventExecutor extends AbstractScheduledEventEx
      * Poll all tasks from the task queue and run them via {@link Runnable#run()} method.  This method stops running
      * the tasks in the task queue and returns if it ran longer than {@code timeoutNanos}.
      */
-    @SuppressWarnings("NonAtomicOperationOnVolatileField")
     protected boolean runAllTasks(long timeoutNanos) {
         fetchFromScheduledTaskQueue(taskQueue);
         Runnable task = pollTask();
@@ -538,11 +544,11 @@ public abstract class SingleThreadEventExecutor extends AbstractScheduledEventEx
             return false;
         }
 
-        final long deadline = timeoutNanos > 0 ? getCurrentTimeNanos() + timeoutNanos : 0;
+        final long workStartTime = getCurrentTimeNanos();
+        final long deadline = timeoutNanos > 0 ? workStartTime + timeoutNanos : 0;
         long runTasks = 0;
         long lastExecutionTime;
 
-        long workStartTime = ticker().nanoTime();
         for (;;) {
             safeExecute(task);
 
@@ -564,9 +570,8 @@ public abstract class SingleThreadEventExecutor extends AbstractScheduledEventEx
             }
         }
 
-        long workEndTime = ticker().nanoTime();
-        accumulatedActiveTimeNanos += workEndTime - workStartTime;
-        lastActivityTimeNanos = workEndTime;
+        // lastExecutionTime was taken right after the last task, reuse it instead of calling nanoTime() again.
+        addActiveTime(lastExecutionTime - workStartTime, lastExecutionTime);
 
         afterRunningAllTasks();
         this.lastExecutionTime = lastExecutionTime;
@@ -614,7 +619,7 @@ public abstract class SingleThreadEventExecutor extends AbstractScheduledEventEx
     protected void updateLastExecutionTime() {
         long now = getCurrentTimeNanos();
         lastExecutionTime = now;
-        lastActivityTimeNanos = now;
+        LAST_ACTIVITY_TIME_NANOS_UPDATER.lazySet(this, now);
     }
 
     /**
@@ -635,20 +640,37 @@ public abstract class SingleThreadEventExecutor extends AbstractScheduledEventEx
      *
      * @param nanos The active time in nanoseconds to add.
      */
-    @SuppressWarnings("NonAtomicOperationOnVolatileField")
     protected void reportActiveIoTime(long nanos) {
         assert inEventLoop();
         if (nanos > 0) {
-            accumulatedActiveTimeNanos += nanos;
-            lastActivityTimeNanos = ticker().nanoTime();
+            addActiveTime(nanos, ticker().nanoTime());
         }
+    }
+
+    /**
+     * Adds to the total active time and updates the timestamp of the last activity. Must only be called from the
+     * event loop thread, which is the only writer of both fields. Ordered stores are enough as readers on other
+     * threads only need to see the values eventually, this avoids the cost of a full volatile write.
+     */
+    private void addActiveTime(long nanos, long now) {
+        TOTAL_ACTIVE_TIME_NANOS_UPDATER.lazySet(this, totalActiveTimeNanos + nanos);
+        LAST_ACTIVITY_TIME_NANOS_UPDATER.lazySet(this, now);
     }
 
     /**
      * Returns the accumulated active time since the last call and resets the counter.
      */
     protected long getAndResetAccumulatedActiveTimeNanos() {
-        return ACCUMULATED_ACTIVE_TIME_NANOS_UPDATER.getAndSet(this, 0);
+        // The event loop thread only ever increases totalActiveTimeNanos, so instead of resetting it (which would race
+        // with the non-atomic update done by the event loop thread) remember the value we have seen and return the
+        // difference.
+        for (;;) {
+            long reset = resetActiveTimeNanos;
+            long total = totalActiveTimeNanos;
+            if (RESET_ACTIVE_TIME_NANOS_UPDATER.compareAndSet(this, reset, total)) {
+                return total - reset;
+            }
+        }
     }
 
     /**
